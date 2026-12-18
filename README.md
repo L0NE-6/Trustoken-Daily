@@ -241,6 +241,13 @@ JSONL 每账号一行：
 
 ---
 
+## 🎯 每日 AI 任务（daily_ai_1 / daily_ai_5）
+
+- 签到 + 领取 `claimable` 任务奖励保持原逻辑。
+- 未达标任务（`locked` / `in_progress` 且 `progress < target`）：按 AiPy Pro 完整任务形态向 `https://api.trustoken.cn/v1/chat/completions` 补发请求（OpenAI/Python SDK 头组 + `aipy-task-id`/`x-aipy-task-*` + 内嵌完整 system prompt + `stream` + `include_usage`），任务间隔默认 36s，随后轮询结算（默认最多 120s）并自动领取 `daily_ai_1`（50 灵石）/ `daily_ai_5`（150 灵石）。
+- 环境变量：`TRUSTOKEN_AI_TASKS=off` 关闭补任务；`TRUSTOKEN_TASK_INTERVAL`（秒，默认 36）、`TRUSTOKEN_TASK_WAIT`（秒，默认 120）、`TRUSTOKEN_TASK_POLL`（秒，默认 12）、`TRUSTOKEN_AI_TASK_BASE`。
+- 不自动处理：邀请新用户注册（需手机号/验证码）。
+
 ## 🧪 测试与静态检查
 
 ```bash
