@@ -1,7 +1,7 @@
 # 🪙 Trustoken Daily
 
 [简体中文](../README.md) · [English](README.en.md) · [繁體中文](README.zh-Hant.md) · **日本語** · [한국어](README.ko.md) · [Português (BR)](README.pt-BR.md)
-> バージョン：**v1.0.0**（2026-11-24）
+> バージョン：**v1.1.0**（2026-12-29）
 
 単一 Python ファイルで動かす、Trustoken の複数アカウント毎日チェックインとデイリータスク受取。
 

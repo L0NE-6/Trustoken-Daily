@@ -8,6 +8,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import re
@@ -21,7 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import requests
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 BASE = "https://www.trustoken.cn"
 DEFAULT_TIMEOUT = 20
 SELF_PATH = "/api/user/self"
@@ -29,6 +30,13 @@ CHECKIN_STATUS_PATH = "/api/user/checkin/status"
 CHECKIN_PATH = "/api/user/checkin"
 DAILY_TASKS_PATH = "/api/user/daily_tasks/status"
 DAILY_CLAIM_PATH = "/api/user/daily_tasks/claim"
+# 1 元 = 500,000 quota；100 灵石 = 1 元 ⇒ 1 灵石 = 5,000 quota。
+# /api/user/self 的 quota 与签到/任务奖励（total_reward / reward）都是 quota 单位。
+QUOTA_PER_STONE = 5000.0
+# 签到窗口：北京时间 08:00–22:00（状态里的 window_open 为权威，缺失时才按时间判断）。
+CHECKIN_WINDOW_START = 8
+CHECKIN_WINDOW_END = 22
+LEVEL_NAMES = ("凡人", "筑基", "金丹")
 
 # 「每日 AI 任务」= AiPy Pro 客户端的一次任务（会话）。实测只有完整任务形态的
 # /chat/completions 请求才计入 daily_ai_1 / daily_ai_5 的 progress：OpenAI/Python SDK
@@ -477,18 +485,104 @@ def task_done(task: Dict[str, Any]) -> bool:
         return False
 
 
-def _reward(payload: Dict[str, Any]) -> float:
+def to_stones(quota: Any) -> float:
+    """quota → 灵石（5,000 quota = 1 灵石）。"""
+    try:
+        value = float(quota or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if value <= 0:
+        return 0.0
+    return round(value / QUOTA_PER_STONE, 2)
+
+
+def _reward_raw(payload: Dict[str, Any]) -> Optional[float]:
     data = _data(payload)
     if not isinstance(data, dict):
-        return 0
+        return None
     for key in ("total_reward", "reward", "reward_amount"):
+        if key not in data:
+            continue
         try:
-            value = float(data.get(key) or 0)
-            if value > 0:
-                return value
+            return float(data.get(key) or 0)
         except (TypeError, ValueError):
             continue
-    return 0
+    return None
+
+
+def _reward(payload: Dict[str, Any]) -> float:
+    raw = _reward_raw(payload)
+    return to_stones(raw) if raw and raw > 0 else 0.0
+
+
+def beijing_hour() -> int:
+    return datetime.now(timezone(timedelta(hours=8))).hour
+
+
+def window_open(status: Mapping[str, Any]) -> bool:
+    """签到窗口：window_open 字段优先（上游权威），缺失时按北京时间 08:00–22:00。"""
+    if isinstance(status.get("window_open"), bool):
+        return bool(status["window_open"])
+    hour = beijing_hour()
+    return CHECKIN_WINDOW_START <= hour < CHECKIN_WINDOW_END
+
+
+def is_phone_bind_gate(message: Any) -> bool:
+    """实名认证新规：未绑手机号时签到/领奖被拒的原话。"""
+    return bool(re.search(r"绑定手机号|实名认证", str(message or "")))
+
+
+def level_name(value: Any) -> str:
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        return ""
+    if 0 <= index < len(LEVEL_NAMES):
+        return LEVEL_NAMES[index]
+    return ""
+
+
+def status_notes(status: Mapping[str, Any]) -> List[str]:
+    """状态表里的门槛/冻结/黑名单提示（只读，不影响流程）。"""
+    notes: List[str] = []
+    blacklist = status.get("blacklist") if isinstance(status.get("blacklist"), dict) else {}
+    if blacklist.get("frozen"):
+        until = blacklist.get("freeze_until")
+        notes.append(
+            "账号已被站点黑名单冻结%s，签到奖励不可领"
+            % (f"（至 {until}）" if until else "")
+        )
+    gate = status.get("task_gate") if isinstance(status.get("task_gate"), dict) else {}
+    if gate.get("required") and gate.get("passed") is False:
+        notes.append(
+            "本周期任务门槛 %s/%s（未达标时签到奖励会冻结）"
+            % (gate.get("done", "?"), gate.get("need", "?"))
+        )
+    if status.get("frozen") and not status.get("checked_in_today"):
+        reason = str(status.get("block_reason") or "")
+        if reason == "manual_frozen":
+            notes.append("签到奖励已被管理员限制")
+        elif reason:
+            notes.append("签到奖励冻结：%s" % reason)
+    return notes
+
+
+def has_settling(tasks: Sequence[Dict[str, Any]]) -> bool:
+    """进度已满但状态还没到 claimed/claimable：服务端异步结算中，需要继续等领奖。"""
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        status = str(task.get("status") or "").lower()
+        if status in ("claimed", "completed", "complete", "done", "claimable"):
+            continue
+        try:
+            target = float(task.get("target") or 0)
+            progress = float(task.get("progress") or 0)
+        except (TypeError, ValueError):
+            continue
+        if target > 0 and progress >= target:
+            return True
+    return False
 
 
 def _task_view(tasks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -679,9 +773,35 @@ def run_account(
         credit = 0.0
         claimed = False
         errors: List[str] = []
+        notes: List[str] = []
         before = checkin_status(session)
+        notes.extend(status_notes(before))
+        phone_bind = before.get("phone_bound") is False
+        blocked_reason = ""
+        if not before["checked_in_today"]:
+            gate = before.get("registration_gate") if isinstance(before.get("registration_gate"), dict) else {}
+            if before.get("need_captcha_today"):
+                blocked_reason = "今日签到需图形验证，请在 trustoken.cn 网页端签到一次"
+            elif phone_bind:
+                blocked_reason = "签到与任务奖励需先绑定手机号（实名认证新规），请到 trustoken.cn 控制台绑定"
+            elif gate.get("locked"):
+                try:
+                    seconds = int(gate.get("remaining_seconds") or 0)
+                except (TypeError, ValueError):
+                    seconds = 0
+                blocked_reason = "新号注册保护期（约剩 %d 分钟），暂不能签到" % max(
+                    1, int(math.ceil(seconds / 60.0))
+                )
+            elif not window_open(before):
+                blocked_reason = (
+                    "未到签到窗口（每日 08:00–22:00 北京时间，现在 %d 点）" % beijing_hour()
+                )
+
         if before["checked_in_today"]:
             checkin_detail = {"outcome": "done", "status": before}
+        elif blocked_reason:
+            checkin_detail = {"outcome": "blocked", "status": before, "message": blocked_reason}
+            notes.append(blocked_reason)
         else:
             post_error: Optional[str] = None
             post_payload: Dict[str, Any] = {}
@@ -691,86 +811,139 @@ def run_account(
                 post_error = _sanitize(exc)
             after = checkin_status(session)
             if not after["checked_in_today"]:
-                if post_error:
-                    raise ApiError(f"签到提交失败，服务端仍显示未签到：{post_error}")
-                raise ApiError("签到提交返回后，服务端仍显示未签到")
-            reward = _reward(post_payload)
-            credit += reward
-            claimed = True
-            checkin_detail = {
-                "outcome": "claimed",
-                "before": before,
-                "after": after,
-                "reward": reward,
-                "post_error": post_error,
-            }
+                if post_error and is_phone_bind_gate(post_error):
+                    phone_bind = True
+                    blocked_reason = "签到需先绑定手机号（实名认证新规）"
+                    checkin_detail = {
+                        "outcome": "blocked",
+                        "status": after,
+                        "message": blocked_reason,
+                    }
+                    notes.append(blocked_reason)
+                else:
+                    if post_error:
+                        raise ApiError(f"签到提交失败，服务端仍显示未签到：{post_error}")
+                    raise ApiError("签到提交返回后，服务端仍显示未签到")
+            else:
+                reward = _reward(post_payload)
+                credit += reward
+                claimed = True
+                raw_reward = _reward_raw(post_payload)
+                if raw_reward is not None and raw_reward <= 0:
+                    freeze = before.get("freeze_progress") if isinstance(before.get("freeze_progress"), dict) else {}
+                    task_gate = before.get("task_gate") if isinstance(before.get("task_gate"), dict) else {}
+                    try:
+                        need = max(
+                            0,
+                            int(task_gate.get("need") or freeze.get("need") or 0)
+                            - int(task_gate.get("done") or freeze.get("done") or 0),
+                        )
+                    except (TypeError, ValueError):
+                        need = 0
+                    if str(before.get("block_reason") or "") == "manual_frozen":
+                        notes.append("签到成功，但奖励发放已被管理员限制（请联系站点管理员）")
+                    else:
+                        notes.append(
+                            "签到成功，奖励已冻结：完成 %s 个 AI 任务即可解锁"
+                            % (need if need > 0 else "剩余")
+                        )
+                level = level_name(before.get("user_level"))
+                cycle = before.get("cycle_day")
+                if cycle:
+                    notes.append(
+                        "本轮第 %s 天%s" % (cycle, f"（{level}）" if level else "")
+                    )
+                checkin_detail = {
+                    "outcome": "claimed",
+                    "before": before,
+                    "after": after,
+                    "reward": reward,
+                    "post_error": post_error,
+                }
 
         tasks_before = daily_task_status(session)
         claimed_tasks: List[Dict[str, Any]] = []
-        claimed_tasks, claim_errors, claim_credit = claim_claimable_tasks(session, tasks_before)
-        errors.extend(claim_errors)
-        if claim_credit:
-            credit += claim_credit
-            claimed = True
+        claim_errors: List[str] = []
+        claim_credit = 0.0
+        if phone_bind:
+            notes.append("实名门槛未过，跳过每日任务领取")
+        else:
+            claimed_tasks, claim_errors, claim_credit = claim_claimable_tasks(
+                session, tasks_before
+            )
+            if any(is_phone_bind_gate(message) for message in claim_errors):
+                phone_bind = True
+                notes.append("任务领取需先绑定手机号（站点实名认证新规）")
+                claim_errors = [
+                    message for message in claim_errors if not is_phone_bind_gate(message)
+                ]
+            errors.extend(claim_errors)
+            if claim_credit:
+                credit += claim_credit
+                claimed = True
 
         tasks_after = daily_task_status(session) if claimed_tasks else tasks_before
 
         # 每日 AI 任务（daily_ai_1 / daily_ai_5）：未达标时按完整任务形态补发请求，
         # 再轮询结算并领取。补发失败只记录原因，不把已完成的签到/领奖算失败。
+        # 进度已满但还没结算（has_settling）同样要轮询：否则晚到的奖励会跨天丢失。
         ai_task_detail: Dict[str, Any] = {}
-        if ai_tasks_enabled():
-            gaps = task_gaps(tasks_after)
-            if gaps:
-                need = max(
-                    int(task.get("target") or 0) - int(task.get("progress") or 0)
-                    for task in gaps
-                )
-                interval = _task_env_float("TRUSTOKEN_TASK_INTERVAL", 36.0)
-                wait_seconds = _task_env_float("TRUSTOKEN_TASK_WAIT", 120.0)
-                poll_interval = _task_env_float("TRUSTOKEN_TASK_POLL", 12.0)
-                attempted = 0
-                send_errors: List[str] = []
-                for index in range(max(0, need)):
-                    if index:
-                        time.sleep(interval)
-                    outcome = send_ai_task(account.token)
-                    if not outcome.get("ok"):
-                        send_errors.append(
-                            f"第 {index + 1} 个 AI 任务失败（HTTP {outcome.get('status') or 0}）"
-                        )
-                        break
-                    attempted += 1
-                claimed_ai: List[Dict[str, Any]] = []
-                deadline = time.monotonic() + wait_seconds
-                while attempted > 0:
-                    tasks_after = daily_task_status(session)
-                    more_claimed, more_errors, more_credit = claim_claimable_tasks(
-                        session, tasks_after
+        gaps = task_gaps(tasks_after)
+        settling = has_settling(tasks_after)
+        if ai_tasks_enabled() and not phone_bind and (gaps or settling):
+            need = (
+                max(int(task.get("target") or 0) - int(task.get("progress") or 0) for task in gaps)
+                if gaps
+                else 0
+            )
+            interval = _task_env_float("TRUSTOKEN_TASK_INTERVAL", 36.0)
+            wait_seconds = _task_env_float("TRUSTOKEN_TASK_WAIT", 120.0)
+            poll_interval = _task_env_float("TRUSTOKEN_TASK_POLL", 12.0)
+            attempted = 0
+            send_errors: List[str] = []
+            for index in range(max(0, need)):
+                if index:
+                    time.sleep(interval)
+                outcome = send_ai_task(account.token)
+                if not outcome.get("ok"):
+                    send_errors.append(
+                        f"第 {index + 1} 个 AI 任务失败（HTTP {outcome.get('status') or 0}）"
                     )
-                    claimed_tasks.extend(more_claimed)
-                    claimed_ai.extend(more_claimed)
-                    errors.extend(more_errors)
-                    if more_credit:
-                        credit += more_credit
-                        claimed = True
-                    if more_claimed:
-                        # 领取后立刻回读，确认服务端已把任务落成 claimed/completed
-                        tasks_after = daily_task_status(session)
-                    if not task_gaps(tasks_after) or time.monotonic() >= deadline:
-                        break
-                    time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
-                ai_task_detail = {
-                    "enabled": True,
-                    "gaps_before": _task_view(gaps),
-                    "requested": need,
-                    "attempted": attempted,
-                    "errors": send_errors,
-                    "claimed": claimed_ai,
-                    "pending": _task_view(task_gaps(tasks_after)),
-                }
-        elif task_gaps(tasks_after):
+                    break
+                attempted += 1
+            claimed_ai: List[Dict[str, Any]] = []
+            deadline = time.monotonic() + wait_seconds
+            while attempted > 0 or settling:
+                tasks_after = daily_task_status(session)
+                more_claimed, more_errors, more_credit = claim_claimable_tasks(
+                    session, tasks_after
+                )
+                claimed_tasks.extend(more_claimed)
+                claimed_ai.extend(more_claimed)
+                errors.extend(more_errors)
+                if more_credit:
+                    credit += more_credit
+                    claimed = True
+                if more_claimed:
+                    # 领取后立刻回读，确认服务端已把任务落成 claimed/completed
+                    tasks_after = daily_task_status(session)
+                settling = has_settling(tasks_after)
+                if (not task_gaps(tasks_after) and not settling) or time.monotonic() >= deadline:
+                    break
+                time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
             ai_task_detail = {
-                "enabled": False,
+                "enabled": True,
+                "gaps_before": _task_view(gaps),
+                "settling_before": bool(settling),
+                "requested": need,
+                "attempted": attempted,
+                "errors": send_errors,
+                "claimed": claimed_ai,
+                "pending": _task_view(task_gaps(tasks_after)),
+            }
+        elif task_gaps(tasks_after) or has_settling(tasks_after):
+            ai_task_detail = {
+                "enabled": False if not phone_bind else True,
                 "pending": _task_view(task_gaps(tasks_after)),
             }
 
@@ -787,6 +960,7 @@ def run_account(
             "daily_tasks_before": _task_view(tasks_before),
             "daily_tasks_after": _task_view(tasks_after),
             "claimed_tasks": claimed_tasks,
+            "notes": notes,
         }
         if ai_task_detail:
             detail["ai_tasks"] = ai_task_detail
@@ -808,11 +982,14 @@ def run_account(
                 f"{task.get('task_type')} {task.get('progress')}/{task.get('target')}"
                 for task in pending
             )
+        base_message = "签到与每日任务已完成" if claimed else "服务端确认今日签到与任务状态已完成"
+        if notes:
+            base_message = "；".join([base_message] + notes)
         return AccountResult(
             account=account,
             ok=True,
             outcome="claimed" if claimed else "done",
-            message=("签到与每日任务已完成" if claimed else "服务端确认今日签到与任务状态已完成") + suffix,
+            message=_sanitize(base_message + suffix),
             credit=credit,
             detail=detail,
         )

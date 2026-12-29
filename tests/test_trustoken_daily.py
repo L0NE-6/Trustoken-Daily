@@ -74,7 +74,7 @@ class TrustokenDailyTests(unittest.TestCase):
             [
                 FakeResponse({"success": True, "data": {"id": 1}}),
                 FakeResponse({"success": True, "data": {"checked_in_today": False}}),
-                FakeResponse({"success": True, "data": {"total_reward": 10}}),
+                FakeResponse({"success": True, "data": {"total_reward": 500000}}),
                 FakeResponse({"success": True, "data": {"checked_in_today": True}}),
                 FakeResponse(
                     {
@@ -92,7 +92,7 @@ class TrustokenDailyTests(unittest.TestCase):
                         },
                     }
                 ),
-                FakeResponse({"success": True, "data": {"reward": 5}}),
+                FakeResponse({"success": True, "data": {"reward": 250000}}),
                 FakeResponse(
                     {
                         "success": True,
@@ -114,7 +114,7 @@ class TrustokenDailyTests(unittest.TestCase):
         result = daily.run_account(account(), session=session)
         self.assertTrue(result.ok)
         self.assertEqual(result.outcome, "claimed")
-        self.assertEqual(result.credit, 15)
+        self.assertEqual(result.credit, 150)
         self.assertEqual(session.calls[2]["json"], None)
         self.assertEqual(session.calls[5]["json"], {"task_type": "daily_ai_1"})
 
@@ -258,8 +258,8 @@ class TrustokenDailyTests(unittest.TestCase):
                         },
                     }
                 ),
-                FakeResponse({"success": True, "data": {"reward": 50}}),
-                FakeResponse({"success": True, "data": {"reward": 150}}),
+                FakeResponse({"success": True, "data": {"reward": 250000}}),
+                FakeResponse({"success": True, "data": {"reward": 750000}}),
                 FakeResponse(
                     {
                         "success": True,
@@ -321,6 +321,213 @@ class TrustokenDailyTests(unittest.TestCase):
         self.assertEqual(result.outcome, "done")
         self.assertFalse(result.detail["ai_tasks"]["enabled"])
         self.assertIn("待完成", result.message)
+
+    def test_reward_is_converted_from_quota_to_stones(self):
+        self.assertEqual(daily.to_stones(500000), 100.0)
+        self.assertEqual(daily.to_stones(250000), 50.0)
+        self.assertEqual(daily.to_stones(0), 0.0)
+        self.assertEqual(daily.to_stones(None), 0.0)
+        self.assertEqual(daily._reward({"success": True, "data": {"total_reward": 500000}}), 100.0)
+
+    def test_window_open_prefers_upstream_field(self):
+        self.assertTrue(daily.window_open({"window_open": True}))
+        self.assertFalse(daily.window_open({"window_open": False}))
+
+    def test_captcha_gate_skips_signin_but_still_claims_tasks(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {
+                            "checked_in_today": False,
+                            "need_captcha_today": True,
+                            "cycle_day": 3,
+                        },
+                    }
+                ),
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {
+                            "tasks": [
+                                {
+                                    "task_type": "daily_ai_1",
+                                    "status": "claimable",
+                                    "progress": 1,
+                                    "target": 1,
+                                }
+                            ]
+                        },
+                    }
+                ),
+                FakeResponse({"success": True, "data": {"reward": 250000}}),
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {
+                            "tasks": [
+                                {
+                                    "task_type": "daily_ai_1",
+                                    "status": "claimed",
+                                    "progress": 1,
+                                    "target": 1,
+                                }
+                            ]
+                        },
+                    }
+                ),
+            ]
+        )
+        result = daily.run_account(daily.Account("主号", "token-abc", "42"), session=session)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.outcome, "claimed")
+        self.assertEqual(result.credit, 50)
+        self.assertIn("图形验证", result.message)
+        self.assertEqual(result.detail["checkin"]["outcome"], "blocked")
+        # 没有发起 POST /api/user/checkin
+        self.assertFalse(any(call["method"] == "POST" and "checkin" in call["url"] for call in session.calls))
+
+    def test_phone_bind_gate_skips_signin_and_claims(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {
+                            "checked_in_today": False,
+                            "phone_bound": False,
+                            "tasks": [],
+                        },
+                    }
+                ),
+                FakeResponse({"success": True, "data": {"tasks": []}}),
+            ]
+        )
+        result = daily.run_account(daily.Account("主号", "token-abc", "42"), session=session)
+        self.assertTrue(result.ok)
+        self.assertIn("绑定手机号", result.message)
+        self.assertEqual(result.detail["checkin"]["outcome"], "blocked")
+        self.assertEqual(len(session.calls), 2)
+
+    def test_window_closed_skips_signin_but_claims_tasks(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {"checked_in_today": False, "window_open": False},
+                    }
+                ),
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {
+                            "tasks": [
+                                {
+                                    "task_type": "daily_ai_1",
+                                    "status": "claimable",
+                                    "progress": 1,
+                                    "target": 1,
+                                }
+                            ]
+                        },
+                    }
+                ),
+                FakeResponse({"success": True, "data": {"reward": 250000}}),
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {
+                            "tasks": [
+                                {
+                                    "task_type": "daily_ai_1",
+                                    "status": "claimed",
+                                    "progress": 1,
+                                    "target": 1,
+                                }
+                            ]
+                        },
+                    }
+                ),
+            ]
+        )
+        result = daily.run_account(daily.Account("主号", "token-abc", "42"), session=session)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.outcome, "claimed")
+        self.assertIn("签到窗口", result.message)
+
+    def test_has_settling_keeps_polling_until_claimable(self):
+        tasks_settling = [
+            {
+                "task_type": "daily_ai_1",
+                "status": "in_progress",
+                "progress": 1,
+                "target": 1,
+            }
+        ]
+        self.assertTrue(daily.has_settling(tasks_settling))
+        self.assertFalse(daily.has_settling([{"status": "claimable", "progress": 1, "target": 1}]))
+        session = FakeSession(
+            [
+                FakeResponse({"success": True, "data": {"checked_in_today": True}}),
+                FakeResponse({"success": True, "data": {"tasks": tasks_settling}}),
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {
+                            "tasks": [
+                                {
+                                    "task_type": "daily_ai_1",
+                                    "status": "claimable",
+                                    "progress": 1,
+                                    "target": 1,
+                                }
+                            ]
+                        },
+                    }
+                ),
+                FakeResponse({"success": True, "data": {"reward": 250000}}),
+                FakeResponse(
+                    {
+                        "success": True,
+                        "data": {
+                            "tasks": [
+                                {
+                                    "task_type": "daily_ai_1",
+                                    "status": "claimed",
+                                    "progress": 1,
+                                    "target": 1,
+                                }
+                            ]
+                        },
+                    }
+                ),
+            ]
+        )
+        os.environ["TRUSTOKEN_TASK_WAIT"] = "5"
+        os.environ["TRUSTOKEN_TASK_POLL"] = "0"
+        try:
+            result = daily.run_account(daily.Account("主号", "token-abc", "42"), session=session)
+        finally:
+            for key in ("TRUSTOKEN_TASK_WAIT", "TRUSTOKEN_TASK_POLL"):
+                os.environ.pop(key, None)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.outcome, "claimed")
+        self.assertEqual(result.credit, 50)
+        self.assertEqual(result.detail["ai_tasks"]["attempted"], 0)
+        self.assertEqual(len(result.detail["ai_tasks"]["claimed"]), 1)
+
+    def test_status_notes_report_blacklist_and_task_gate(self):
+        notes = daily.status_notes(
+            {
+                "blacklist": {"frozen": True, "freeze_until": "2027-01-01"},
+                "task_gate": {"required": True, "passed": False, "done": 1, "need": 3},
+            }
+        )
+        joined = "；".join(notes)
+        self.assertIn("黑名单冻结", joined)
+        self.assertIn("1/3", joined)
 
 
 if __name__ == "__main__":

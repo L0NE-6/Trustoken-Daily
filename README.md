@@ -6,7 +6,7 @@
 
 **Trustoken 每日签到 · 每日任务领取 · 多账号单文件 Python**
 
-> 当前版本：**v1.0.0**（2026-11-24） · 签到和 claimable 任务分别提交、分别回读
+> 当前版本：**v1.1.0**（2026-12-29） · 签到状态门槛（窗口/验证码/实名）· 奖励按灵石换算 · 异步结算等待领取
 
 [简体中文](README.md) · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
@@ -60,7 +60,10 @@ Trustoken 脚本先解析 UID，再执行签到和每日任务。签到与任务
 - `备注|access_token|uid`、省略 UID 和裸 access token。
 - UID 缺失时读取 `/api/user/self` 的 `id` / `user_id`。
 - `checked_in_today` 严格布尔回读。
-- 仅领取 `status=claimable` 的任务，按 `task_type` 提交。
+- 签到状态门槛：`window_open`（每日 08:00–22:00 北京时间）、`need_captcha_today`（需网页过图形验证）、`phone_bound=false`（实名认证新规，需先绑定手机号）、`registration_gate.locked`（新号注册保护期）、`blacklist.frozen` / `frozen` / `task_gate` 提示；命中门槛时跳过注定被拒的 POST，并如实写入结果。
+- 仅领取 `status=claimable` 的任务，按 `task_type` 提交；`phone_bound=false` 时不再空发领取请求。
+- 奖励单位换算：上游 `total_reward` / `reward` 为 quota，按 `5,000 quota = 1 灵石` 换算后计入 `credit`。
+- 任务进度已满但服务端尚未结算（`progress >= target` 且状态未到 `claimable`/`claimed`）时继续轮询，结算出现 `claimable` 后自动领取。
 - 任务状态、进度、目标和奖励回读。
 - JSONL、中文摘要和可选多渠道通知。
 
@@ -88,11 +91,18 @@ New-Api-User: <uid>
 | 字段 | 说明 |
 | :--- | :--- |
 | `checked_in_today` | 签到状态布尔字段。 |
+| `window_open` | 签到窗口是否开放（缺失时按北京时间 08:00–22:00 判断）。 |
+| `need_captcha_today` | 今日签到是否需要图形验证（需在网页端完成）。 |
+| `phone_bound` | 是否已绑定手机号；为 `false` 时签到与任务奖励均被拒。 |
+| `registration_gate` | 新号注册保护期（`locked` / `remaining_seconds`）。 |
+| `frozen` / `freeze_progress` / `task_gate` | 奖励冻结与周期任务门槛。 |
+| `blacklist` | 黑名单冻结（`frozen` / `freeze_until`）。 |
+| `cycle_day` / `user_level` | 本轮已签天数与等级（凡人 / 筑基 / 金丹）。 |
 | `data.tasks[]` | 每日任务列表。 |
 | `status=claimable` | 可领取任务。 |
 | `task_type` | 任务领取请求字段。 |
 | `progress` / `target` | 任务进度与目标。 |
-| `total_reward` / `reward` / `reward_amount` | 奖励候选字段。 |
+| `total_reward` / `reward` / `reward_amount` | 奖励候选字段（quota 单位，`5,000 quota = 1 灵石`）。 |
 
 签到 POST 后必须重新读取 `checked_in_today=true`。任务 claim 后必须重新读取该任务为 `claimed`、`completed`、`complete`、`done` 或 `progress >= target`。
 
@@ -245,6 +255,7 @@ JSONL 每账号一行：
 
 - 签到 + 领取 `claimable` 任务奖励保持原逻辑。
 - 未达标任务（`locked` / `in_progress` 且 `progress < target`）：按 AiPy Pro 完整任务形态向 `https://api.trustoken.cn/v1/chat/completions` 补发请求（OpenAI/Python SDK 头组 + `aipy-task-id`/`x-aipy-task-*` + 内嵌完整 system prompt + `stream` + `include_usage`），任务间隔默认 36s，随后轮询结算（默认最多 120s）并自动领取 `daily_ai_1`（50 灵石）/ `daily_ai_5`（150 灵石）。
+- 进度已满但状态未到 `claimable`（服务端异步结算，通常 12–20s）：不提前退出，继续轮询到可领取并自动领取，避免晚到奖励跨天丢失。
 - 环境变量：`TRUSTOKEN_AI_TASKS=off` 关闭补任务；`TRUSTOKEN_TASK_INTERVAL`（秒，默认 36）、`TRUSTOKEN_TASK_WAIT`（秒，默认 120）、`TRUSTOKEN_TASK_POLL`（秒，默认 12）、`TRUSTOKEN_AI_TASK_BASE`。
 - 不自动处理：邀请新用户注册（需手机号/验证码）。
 
@@ -306,7 +317,7 @@ Trustoken-Daily/
 
 ## 📦 版本与发布
 
-- 当前清单版本：`v1.0.0`，日期 `2026-11-24`。
+- 当前清单版本：`v1.1.0`，日期 `2026-12-29`。
 - 脚本版本与 `trustoken_daily.py` 内的 `VERSION` 保持一致。
 - 更新记录见 [CHANGELOG.md](CHANGELOG.md)，下载入口见 [Releases](https://github.com/L0NE-6/Trustoken-Daily/releases)。
 - Release 徽标由 GitHub 实时生成；如果页面尚未创建对应 Release，以 `CHANGELOG.md` 和仓库提交为准。
